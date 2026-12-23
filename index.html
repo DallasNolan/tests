@@ -287,6 +287,9 @@
     #lesson-bar { height: 8px; background: #111; border-radius: 9px; margin-bottom: 8px; overflow: hidden; }
     #lesson-fill { height: 100%; background: var(--green); }
     #lesson-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+    body.cursor-mode .walk-help, body:not(.cursor-mode) .cursor-help { display: none; }
+    #lesson-keys { font-size: 11px; color: var(--text-dim); margin-top: 8px; }
+    body.coarse #lesson-keys, body[data-mode="focus"] #lesson-keys, #lesson.min #lesson-keys { display: none; }
     #lesson.min #lesson-text, #lesson.min #lesson-btns, #lesson.min #lesson-msg { display: none; }
     body.coarse #lesson { width: 270px; }
     body.coarse #lesson-text { font-size: 12.5px; }
@@ -622,6 +625,7 @@
     <div id="lesson-msg"></div>
     <div id="lesson-bar"><div id="lesson-fill"></div></div>
     <div id="lesson-btns"></div>
+    <div id="lesson-keys"><span class="walk-help">Click the room to look with the mouse · Number keys choose · Esc frees the mouse · M menu</span><span class="cursor-help">Click with your cursor · Drag empty space to look · X exits</span></div>
   </div>
   <div id="joy"><div id="joy-knob"></div></div>
   <div id="vr-gate" class="hidden">
@@ -2853,10 +2857,11 @@
           const dy = locked ? e.movementY : e.clientY - gesture.y;
           gesture.x = e.clientX; gesture.y = e.clientY;
           gesture.moved += Math.hypot(dx, dy);
-          const ndc = locked ? new THREE.Vector2(0, 0) : getNDC(e.clientX, e.clientY);
+          if (locked && gesture.mode === 'item') moveReticle(dx, dy);
+          const ndc = locked ? getNDC(reticle.x, reticle.y) : getNDC(e.clientX, e.clientY);
 
           // While locked, mouse movement turns the view (and carries any dragged object with it)
-          if (state.mode === 'walk' && (locked || (gesture.mode === 'look' && gesture.moved > 6))) {
+          if (state.mode === 'walk' && gesture.mode !== 'item' && (locked || (gesture.mode === 'look' && gesture.moved > 6))) {
             state.player.yaw -= dx * (locked ? 0.0024 : 0.0045);
             state.player.pitch = Math.max(-0.72, Math.min(0.72, state.player.pitch - dy * (locked ? 0.0022 : 0.004)));
           }
@@ -2882,7 +2887,8 @@
           const g = gesture; gesture = null;
           state.isDraggingAtom = false;
           dom.style.cursor = 'default';
-          if (drag) { endDrag(); return; }
+          if (drag) { endDrag(); centreReticle(); return; }
+          centreReticle();
           if (e.type !== 'pointerup' || g.moved > (g.touch ? 10 : 5) || state.mode !== 'walk') return;
 
           // A click or tap without movement: interact with what is under the pointer
@@ -2976,13 +2982,11 @@
           camera.lookAt(p.x + fwdX * 1.5, p.y + 1.15 + p.pitch * 1.5, p.z + fwdZ * 1.5);
         } else {
           camera.position.set(p.x, p.y + 1.48 + bobY - p.landDip, p.z);
-          camera.rotation.order = 'YXZ';
-          camera.rotation.y = p.yaw;
-          camera.rotation.x = p.pitch;
+          camera.rotation.set(p.pitch, p.yaw, 0, 'YXZ');   // roll is always 0, so the horizon stays level
         }
 
         // Crosshair Raycast for Interactables
-        const aim = (!state.pointerLocked && state.cursorNDC) ? state.cursorNDC : new THREE.Vector2(0, 0);
+        const aim = state.pointerLocked ? getNDC(reticle.x, reticle.y) : (state.cursorNDC || new THREE.Vector2(0, 0));
         const found = targetAt(pickMovable(aim, 0), aim) || null;
         state.aimedTarget = found;
         document.getElementById('crosshair-wrap').style.left = ((aim.x + 1) / 2 * 100) + '%';
@@ -3718,6 +3722,15 @@
       function temperature() { return guide.rx === 'endo' ? 22 - lab.mix * 14 : 22 + lab.mix * 28; }
 
       function cardModel() {
+        const m = baseCard();
+        const vr = renderer.xr.isPresenting;
+        const inExperiment = ['predict', 'add', 'stir', 'observe', 'check', 'done', 'titration', 'flame', 'vrbond'].includes(guide.step) && state.mode !== 'focus';
+        if (inExperiment) m.buttons = m.buttons.concat([{ label: 'Exit experiment', fn: exitExperiment }]);
+        if (guide.step === 'menu' || guide.step === 'free') m.buttons = m.buttons.concat([{ label: vr ? 'Exit VR' : 'Exit lab', fn: exitLab }]);
+        return m;
+      }
+
+      function baseCard() {
         const vr = renderer.xr.isPresenting;
         const r = REACTIONS[guide.rx];
         const n = ORDER.indexOf(guide.rx);
@@ -3726,7 +3739,7 @@
 
         if (state.mode === 'focus' && state.deskKind === 'sandbox') {
           return { title: 'All 118 elements', text: 'Pick two elements from the list, then drag one atom toward the other to see how they bond.',
-            buttons: [B(guide.data ? 'Hide data' : 'Show data', () => { guide.data = !guide.data; }), B('Leave desk', () => { returnToLab(false); setGuide('menu'); })] };
+            buttons: [B(guide.data ? 'Hide data' : 'Show data', () => { guide.data = !guide.data; }), B('Leave desk', exitExperiment)] };
         }
         if (state.mode === 'focus') {
           const q = QUESTS[state.currentQuestIdx];
@@ -3735,14 +3748,16 @@
           if (done && state.pendingNextQuest) buttons.push(B('Next quest', () => { guide.questSeen = state.completedQuests.size; startQuestById(state.pendingNextQuest); }, true));
           if (!$('btn-lattice').classList.contains('hidden')) buttons.push(B(state.latticeActive ? 'Back to ions' : 'Build crystal', () => $('btn-lattice').click(), true));
           buttons.push(B(guide.data ? 'Hide data' : 'Show data', () => { guide.data = !guide.data; }));
-          buttons.push(B('Leave desk', () => { returnToLab(false); setGuide('menu'); }));
+          buttons.push(B('Leave desk', exitExperiment));
           if (state.completedQuests.size === QUESTS.length) return { title: 'All bonding quests done', text: 'You built every bond type.', buttons };
           return { title: done ? 'Quest complete!' : q.title, text: done ? 'Up next: ' + q.title : q.desc + (q.id < 3 || q.id === 4 ? ' Drag one atom toward the other.' : ''), buttons, progress: state.completedQuests.size / QUESTS.length };
         }
 
         const bonding = B('Bonding desk', () => { guide.data = false; const q = QUESTS[state.currentQuestIdx]; if (vr) { vrGoto(YOUR_DESK); state.deskKind = 'your'; startVRQuest(q); setGuide('vrbond'); } else startQuestById(q); });
         switch (guide.step) {
-          case 'welcome': return { title: 'Welcome to the lab', text: vr ? 'Push the left stick to walk. Turn with the right stick.' : (coarse ? 'Use the thumb stick to walk. Drag the screen to look around.' : 'Walk with W A S D. Drag empty space to look around.') + ' Try it now.',
+          case 'free': return { title: 'Free explore', text: 'Look around, move things, or pick another activity.',
+            buttons: [B('All activities', () => setGuide('menu'), true)] };
+          case 'welcome': return { title: 'Welcome to the lab', text: vr ? 'Push the left stick to walk. Turn with the right stick.' : (coarse ? 'Use the thumb stick to walk. Drag the screen to look around.' : 'Click the room once, then move the mouse to look. Walk with W A S D.') + ' Try it now.',
             buttons: [B('Start first experiment', () => { if (vr) vrGoto(SB); startReaction('AgCl'); }, true), menu] };
           case 'menu': return { title: 'Pick an activity', text: 'Start anywhere. Each takes a couple of minutes.',
             buttons: ORDER.map((k) => B(REACTIONS[k].title, () => { if (vr) vrGoto(SB); startReaction(k); })).concat([
@@ -3799,11 +3814,11 @@
           $('lesson-msg').textContent = guide.msg;
           $('lesson').classList.toggle('min', guide.min);
           const box = $('lesson-btns'); box.innerHTML = '';
-          m.buttons.forEach((b) => {
+          m.buttons.forEach((b, i) => {
             const el = document.createElement('button');
             el.className = 'dc-btn sm' + (b.primary ? ' primary' : '');
-            el.textContent = b.label;
-            el.addEventListener('click', () => { b.fn(); cardSig = ''; });
+            el.textContent = (!coarse && i < 9 ? (i + 1) + '. ' : '') + b.label;
+            el.addEventListener('click', () => { b.fn(); cardSig = ''; if (state.mode === 'walk' && guide.step !== 'welcome') lockCursorNow(); });
             box.appendChild(el);
           });
         }
@@ -3886,13 +3901,10 @@
         window.addEventListener('pointermove', (e) => {
           if (!stir || e.pointerId !== stir.id) return;
           e.stopPropagation();
-          if (state.pointerLocked) {
-            state.player.yaw -= e.movementX * 0.0024;
-            state.player.pitch = Math.max(-0.72, Math.min(0.72, state.player.pitch - e.movementY * 0.0022));
-          }
-          stirPointer(state.pointerLocked ? new THREE.Vector2() : getNDC(e.clientX, e.clientY));
+          if (state.pointerLocked) moveReticle(e.movementX, e.movementY);
+          stirPointer(state.pointerLocked ? getNDC(reticle.x, reticle.y) : getNDC(e.clientX, e.clientY));
         }, true);
-        const stop = (e) => { if (stir && e.pointerId === stir.id) { stir = null; resetRod(); } };
+        const stop = (e) => { if (stir && e.pointerId === stir.id) { stir = null; resetRod(); centreReticle(); } };
         window.addEventListener('pointerup', stop, true);
         window.addEventListener('pointercancel', stop, true);
 
@@ -3914,6 +3926,71 @@
         $('lesson-min').addEventListener('click', () => { guide.min = !guide.min; cardSig = ''; });
         $('lesson-menu').addEventListener('click', () => { if (state.mode === 'focus') returnToLab(false); setGuide('menu'); cardSig = ''; });
         $('lesson-vr').addEventListener('click', toggleVRMode);
+      }
+
+      // ---------------- mouse look, number keys, leaving ----------------
+      const reticle = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+      let lockBlocked = false;
+      function centreReticle() { reticle.x = window.innerWidth / 2; reticle.y = window.innerHeight / 2; }
+      function moveReticle(dx, dy) {
+        reticle.x = Math.max(0, Math.min(window.innerWidth, reticle.x + dx));
+        reticle.y = Math.max(0, Math.min(window.innerHeight, reticle.y + dy));
+      }
+
+      function needsCursor() {
+        return state.mode !== 'walk' || ['menu', 'predict', 'add', 'stir', 'observe', 'check', 'done', 'titration', 'flame'].includes(guide.step);
+      }
+
+      lockCursorNow = function () {
+        if (needsCursor() || coarse || renderer.xr.isPresenting || document.pointerLockElement) return;
+        centreReticle();
+        try {
+          const req = renderer.domElement.requestPointerLock();
+          if (req && req.catch) req.catch(() => {});
+        } catch (e) { lockBlocked = true; }
+      };
+
+      function exitExperiment() {
+        if (stir) { stir = null; }
+        if (state.mode === 'focus' || state.mode === 'inspect') returnToLab(false);
+        lab.added = false; lab.mix = 0; lab.spin = 0; lab.pour = 0;
+        resetRod();
+        workbenchGroup.visible = false;
+        guide.data = false;
+        setGuide('free');
+        if (!renderer.xr.isPresenting) Object.assign(state.player, { z: Math.max(state.player.z, 4.9), pitch: -0.12 });
+      }
+
+      function exitLab() {
+        if (renderer.xr.isPresenting) { renderer.xr.getSession().end(); return; }
+        exitExperiment();
+        if (document.pointerLockElement) document.exitPointerLock();
+        state.mode = 'welcome';
+        state.keys = {};
+        setGuide('welcome');
+        playerBean.visible = true;
+        $('welcome-overlay').classList.remove('hidden');
+        ['crosshair-wrap', 'target-tooltip'].forEach((id) => $(id).classList.add('hidden'));
+      }
+
+      function setupLooking() {
+        document.addEventListener('pointerlockerror', () => { lockBlocked = true; });
+        // First click on the room captures the mouse (registered before the stirring and drag handlers)
+        window.addEventListener('pointerdown', (e) => {
+          if (e.target !== renderer.domElement || e.pointerType !== 'mouse' || e.button !== 0) return;
+          if (needsCursor() || anyModalOpen() || state.pointerLocked || lockBlocked || coarse) return;
+          e.stopPropagation();
+          lockCursorNow();
+        }, true);
+        window.addEventListener('keydown', (e) => {
+          if (state.mode === 'welcome' || anyModalOpen() || e.repeat || e.target.tagName === 'INPUT') return;
+          const k = e.key.toLowerCase();
+          if (k >= '1' && k <= '9') {
+            const b = cardModel().buttons[+k - 1];
+            if (b) { b.fn(); cardSig = ''; }
+          } else if (k === 'x') { exitExperiment(); cardSig = ''; }
+          else if (k === 'm') { if (state.mode === 'focus') returnToLab(false); setGuide('menu'); cardSig = ''; }
+        });
       }
 
       // ---------------- movement and camera ----------------
@@ -4066,6 +4143,8 @@
         updateBench(dt, time);
         if (guide.step !== 'welcome' && state.mode === 'welcome') setGuide('welcome');
         renderCard();
+        if (state.mode !== 'welcome' && needsCursor() && document.pointerLockElement) document.exitPointerLock();
+        document.body.classList.toggle('cursor-mode', needsCursor());
         document.body.dataset.mode = state.mode;
         document.body.classList.toggle('show-data', guide.data && state.mode === 'focus');
         document.body.classList.toggle('show-picker', state.mode === 'focus' && (state.deskKind === 'sandbox' || state.activeStationIdx === 3));
@@ -4076,7 +4155,7 @@
       // ---------------- graphics ----------------
       function upgradeGraphics() {
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        renderer.toneMappingExposure = 1.28;
+        renderer.toneMappingExposure = 1.15;
         // Soft studio reflections for metal and glass
         const env = new THREE.Scene();
         env.add(new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshBasicMaterial({ color: 0x6b7686, side: THREE.BackSide })));
@@ -4087,7 +4166,9 @@
         scene.environment = pm.fromScene(env, 0.04).texture;
         pm.dispose();
         const lights = scene.children.filter((o) => o.isLight);
-        lights[0].intensity = 0.42; lights[1].intensity = 0.7; lights[2].intensity = 0.22;
+        lights[0].intensity = 0.55; lights[1].intensity = 0.62; lights[2].intensity = 0.2;
+        lights[1].position.set(2.5, 10, 3.5);                 // mostly overhead, like ceiling lamps
+        lights[1].shadow.normalBias = 0.025;
         lights[1].shadow.mapSize.set(2048, 2048); lights[1].shadow.bias = -0.0004; lights[1].shadow.radius = 4;
 
         const aniso = renderer.capabilities.getMaxAnisotropy();
@@ -4098,7 +4179,11 @@
           if (!m.isMeshStandardMaterial) return;
           m.envMapIntensity = 0.45;
           if (m.transparent && m.opacity < 0.5) { m.roughness = 0.04; m.envMapIntensity = 1.6; m.depthWrite = false; }
-          else if (m.visible) o.castShadow = o.receiveShadow = true;
+          else if (m.visible) {
+            const flat = o.geometry.type === 'PlaneGeometry';   // floor, walls, ceiling only receive
+            o.castShadow = !flat;
+            o.receiveShadow = true;
+          }
         });
 
         // Contact shadows ground the benches
@@ -4134,6 +4219,7 @@
       function setupStudentLab() {
         buildLabExtras();
         upgradeGraphics();
+        setupLooking();
         setupStudentInput();
         if (coarse) document.body.classList.add('coarse');
         if (navigator.xr) {
